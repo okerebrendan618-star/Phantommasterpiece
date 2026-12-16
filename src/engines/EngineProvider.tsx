@@ -1,4 +1,4 @@
-import { createContext, useContext, useMemo } from 'react';
+import { createContext, useContext, useMemo, type ReactNode } from 'react';
 import { FaceTrackerEngine } from './faceTrackerEngine';
 import { FaceTransformerEngine } from './faceTransformerEngine';
 import { VoiceEngine } from './voiceEngine';
@@ -15,7 +15,7 @@ export interface EngineContextValue {
 
 const EngineContext = createContext<EngineContextValue | null>(null);
 
-export function EngineProvider({ children }: { children: React.ReactNode }) {
+export function EngineProvider({ children }: { children: ReactNode }) {
   const value = useMemo(
     () => ({ tracker, transformer, voice }),
     []

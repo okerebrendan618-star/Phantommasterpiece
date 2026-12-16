@@ -1,12 +1,14 @@
-import { useRef, useState } from 'react';
-import { ChevronDown, Ghost, Radio, Video, VideoOff } from 'lucide-react';
-import { CameraView } from '@/components/CameraView';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Mic, MicOff, Video, VideoOff } from 'lucide-react';
+import { Brand } from '@/components/Brand';
 import { LogConsole } from '@/components/LogConsole';
 import { ReferenceUploader } from '@/components/ReferenceUploader';
 import { StatusGrid, type StatusItem } from '@/components/StatusGrid';
+import { VideoPanel } from '@/components/VideoPanel';
+import { useEngines } from '@/engines/EngineProvider';
 import { useCamera } from '@/lib/useCamera';
 import { useEventLog } from '@/lib/useEventLog';
-import { useFaceTracker } from '@/lib/useFaceTracker';
+import type { ModuleStatus } from '@/engines/types';
 
 const EXPRESSIONS: { key: string; label: string }[] = [
   { key: 'eyeBlinkLeft', label: 'Blink L' },
@@ -18,154 +20,244 @@ const EXPRESSIONS: { key: string; label: string }[] = [
   { key: 'mouthPucker', label: 'Pucker' },
 ];
 
-function FeasibilityCard() {
-  const [open, setOpen] = useState(false);
+const STATUS_TEXT: Record<ModuleStatus, string> = {
+  implemented: 'IMPLEMENTED',
+  prototype: 'PROTOTYPE',
+  experimental: 'EXPERIMENTAL',
+  'not-implemented': 'NOT IMPLEMENTED',
+  'hardware-dependent': 'HARDWARE-DEPENDENT',
+};
+
+const STATUS_BADGE_STYLE: Record<ModuleStatus, string> = {
+  implemented: 'bg-teal-400/10 text-teal-300 ring-teal-400/30',
+  prototype: 'bg-amber-400/10 text-amber-300 ring-amber-400/30',
+  experimental: 'bg-sky-400/10 text-sky-300 ring-sky-400/30',
+  'not-implemented': 'bg-zinc-400/10 text-zinc-400 ring-zinc-400/20',
+  'hardware-dependent': 'bg-orange-400/10 text-orange-300 ring-orange-400/30',
+};
+
+function StatusBadge({ status, label }: { status: ModuleStatus; label: string }) {
   return (
-    <section className="rounded-2xl border border-white/10 bg-white/[0.03]">
-      <button
-        onClick={() => setOpen(!open)}
-        className="flex w-full items-center justify-between px-5 py-4 text-left"
+    <div className="flex items-center justify-between rounded-xl border border-white/5 bg-white/[0.02] px-3 py-2">
+      <span className="text-[12px] font-medium text-zinc-300">{label}</span>
+      <span
+        className={`rounded-full px-2 py-0.5 font-mono text-[9px] font-semibold tracking-wider ring-1 ${STATUS_BADGE_STYLE[status]}`}
       >
-        <span className="flex items-center gap-2.5">
-          <Radio size={16} className="text-teal-400" />
-          <span className="text-[14px] font-semibold">Android integration feasibility</span>
-          <span className="rounded-full bg-amber-400/10 px-2 py-0.5 font-mono text-[10px] font-medium text-amber-400">
-            M1 REPORT
-          </span>
-        </span>
-        <ChevronDown size={16} className={`text-zinc-500 transition-transform ${open ? 'rotate-180' : ''}`} />
-      </button>
-      {open && (
-        <div className="space-y-3 border-t border-white/5 px-5 py-4 text-[13px] leading-relaxed text-zinc-400">
-          <p>
-            <span className="font-semibold text-zinc-200">External virtual camera — NOT AVAILABLE.</span>{' '}
-            Android has no public API for a normal app to publish a camera that WhatsApp, Discord or any
-            other app can select. The official virtual-camera system only works for privileged system apps
-            or rooted devices.
-          </p>
-          <p>
-            <span className="font-semibold text-zinc-200">External virtual microphone — NOT AVAILABLE</span>{' '}
-            without root. One exception exists (an adb-granted routing permission, Android 13+) but it needs
-            a one-time computer pairing and resets — kept as a fallback.
-          </p>
-          <p>
-            <span className="font-semibold text-teal-400">Screen sharing — VERIFIED.</span> The one
-            legitimate, free, no-root route into WhatsApp and Discord calls: run Phantom fullscreen and
-            share your screen during the call. The transformed face appears in the call's share slot rather
-            than the camera slot.
-          </p>
-          <p>
-            <span className="font-semibold text-zinc-200">In-app transformation — VERIFIED.</span> Fully
-            supported on-device; the full pipeline (tracking, transformation, voice) runs inside Phantom's
-            own call layer.
-          </p>
-        </div>
-      )}
-    </section>
+        {STATUS_TEXT[status]}
+      </span>
+    </div>
   );
 }
 
 export default function App() {
+  const { tracker, transformer, voice } = useEngines();
   const { entries, log, clear } = useEventLog();
   const camera = useCamera(log);
-  const [mirror, setMirror] = useState(true);
-  const [showLandmarks, setShowLandmarks] = useState(true);
+
   const [referenceUrl, setReferenceUrl] = useState<string | null>(null);
+  const [refReady, setRefReady] = useState(false);
+  const [transformOn, setTransformOn] = useState(false);
+  const [monitorOn, setMonitorOn] = useState(false);
+  const [levels, setLevels] = useState({ in: 0, out: 0 });
+  const [semis, setSemis] = useState(voice.currentParams.semitones);
+  const [resonance, setResonance] = useState(voice.currentParams.resonanceDb);
+  const [, setTick] = useState(0);
 
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const tracker = useFaceTracker({ videoRef, active: camera.active, log });
+  const camVideoRef = useRef<HTMLVideoElement | null>(null);
+  const outCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // Sync the stream into the video element (React 18 + srcObject needs a manual effect).
-  const stream = camera.stream;
-  const streamRefEffect = useRef<MediaStream | null>(null);
-  if (stream && streamRefEffect.current !== stream) {
-    streamRefEffect.current = stream;
-    queueMicrotask(() => {
-      const v = videoRef.current;
-      if (v && v.srcObject !== stream) v.srcObject = stream;
-      v?.play().catch(() => undefined);
-    });
-  }
+  // Drive UI status reads from the engines at 4 Hz without re-rendering per frame.
+  useEffect(() => {
+    const iv = setInterval(() => setTick((t) => t + 1), 250);
+    return () => clearInterval(iv);
+  }, []);
 
-  const blend = tracker.lastFrame?.blendshapes ?? {};
+  useEffect(() => {
+    tracker.onWarning = (m) => log('warning', 'face', m);
+    transformer.onError = (m) => log('error', 'transform', m);
+    voice.onLevel = (i, o) => setLevels({ in: i, out: o });
+    voice.onError = (m) => log('error', 'voice', m);
+  }, [tracker, transformer, voice, log]);
+
+  // Wire engine graph when camera starts/stops.
+  useEffect(() => {
+    if (!camera.active) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        tracker.attach(camVideoRef.current!);
+        if (!tracker.ready) {
+          log('info', 'face', 'Loading face tracking model (~4 MB, on-device)…');
+          await tracker.init();
+        }
+        if (cancelled) return;
+        tracker.start();
+        log('success', 'face', 'Face tracking active — landmarks, expressions, head pose');
+        transformer.setBackdrop(camVideoRef.current, camera.stream);
+      } catch (err) {
+        if (!cancelled) log('error', 'face', `Model load failed: ${err instanceof Error ? err.message : 'unknown'}`);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      tracker.stop();
+    };
+  }, [camera.active, camera.stream, tracker, transformer, log]);
+
+  useEffect(() => {
+    return () => {
+      tracker.dispose();
+      transformer.dispose();
+    };
+  }, [tracker, transformer]);
+
+  const startTransform = useCallback(async () => {
+    if (!refReady) {
+      log('warning', 'transform', 'Load a reference image first.');
+      return;
+    }
+    transformer.setTrackerSource(() => tracker.snapshot());
+    transformer.attach(outCanvasRef.current!);
+    transformer.mirrored = true;
+    transformer.start();
+    setTransformOn(true);
+    log('info', 'transform', 'Phantom output rendering (mesh-warp prototype).');
+  }, [refReady, transformer, tracker, log]);
+
+  const stopTransform = useCallback(() => {
+    transformer.stop();
+    setTransformOn(false);
+    log('info', 'transform', 'Phantom output stopped.');
+  }, [transformer, log]);
+
+  const handleReference = useCallback(
+    async (dataUrl: string | null) => {
+      setReferenceUrl(dataUrl);
+      setRefReady(false);
+      if (!dataUrl) {
+        transformer.clearReference();
+        if (transformOn) stopTransform();
+        log('info', 'reference', 'Reference cleared.');
+        return;
+      }
+      try {
+        log('info', 'reference', 'Analysing reference face (local, on-device)…');
+        await transformer.loadReference(dataUrl, log);
+        setRefReady(true);
+        if (!transformOn) startTransform();
+      } catch (err) {
+        log('error', 'reference', err instanceof Error ? err.message : 'Could not use reference image.');
+      }
+    },
+    [transformer, transformOn, startTransform, stopTransform, log]
+  );
+
+  const toggleVoice = useCallback(async () => {
+    if (voice.active) {
+      await voice.stop(log);
+      setMonitorOn(false);
+    } else {
+      try {
+        await voice.start(log);
+      } catch {
+        // error already logged by the engine
+      }
+    }
+  }, [voice, log]);
+
+  const toggleMonitor = useCallback(() => {
+    const next = !monitorOn;
+    voice.setMonitoring(next, log);
+    setMonitorOn(next);
+  }, [voice, monitorOn, log]);
+
+  const snapshot = tracker.snapshot();
+  const blend = snapshot?.blendshapes ?? {};
   const get = (k: string) => Math.round((blend[k] ?? 0) * 100);
+  const pose = snapshot?.pose;
 
   const statuses: StatusItem[] = [
     camera.active
       ? { label: 'Camera', state: 'active', detail: `${camera.resolution} @ ${camera.fps} fps` }
       : camera.error
-        ? { label: 'Camera', state: 'error', detail: 'permission / start error' }
+        ? { label: 'Camera', state: 'error', detail: 'start error' }
         : { label: 'Camera', state: 'idle' },
+    voice.active
+      ? { label: 'Microphone (voice)', state: 'active', detail: `latency ~${voice.latencyMs} ms` }
+      : { label: 'Microphone (voice)', state: 'idle' },
     camera.active
-      ? camera.hasAudio
-        ? { label: 'Microphone', state: 'active', detail: 'capture ready' }
-        : { label: 'Microphone', state: 'error', detail: 'not granted' }
-      : { label: 'Microphone', state: 'idle' },
-    tracker.loading
-      ? { label: 'Face detection', state: 'loading', detail: 'loading model…' }
-      : tracker.error
-        ? { label: 'Face detection', state: 'error', detail: 'model failed' }
-        : camera.active
-          ? { label: 'Face detection', state: tracker.faceDetected ? 'active' : 'loading', detail: tracker.faceDetected ? 'face found' : 'searching…' }
-          : { label: 'Face detection', state: 'idle' },
-    camera.active && tracker.faceDetected
-      ? { label: 'Expression tracking', state: 'active', detail: `${tracker.fps} fps` }
-      : { label: 'Expression tracking', state: 'idle' },
-    referenceUrl
-      ? { label: 'Reference image', state: 'active', detail: 'stored locally' }
-      : { label: 'Reference image', state: 'idle', detail: 'none' },
-    { label: 'Android link', state: 'idle', detail: 'M2 — not built yet' },
-    { label: 'Video transmission', state: 'idle', detail: 'M3 — not built yet' },
-    { label: 'Audio transmission', state: 'idle', detail: 'M3 — not built yet' },
-    { label: 'Transformation', state: 'idle', detail: 'M5 — not built yet' },
+      ? tracker.ready
+        ? snapshot
+          ? { label: 'Face tracking', state: 'active', detail: `${snapshot.inferenceFps} infer fps · conf ${Math.round(snapshot.confidence * 100)}%` }
+          : { label: 'Face tracking', state: 'loading', detail: 'searching for face…' }
+        : { label: 'Face tracking', state: 'loading', detail: 'loading model…' }
+      : { label: 'Face tracking', state: 'idle' },
+    transformOn && refReady
+      ? { label: 'Face transformation', state: 'active', detail: `${transformer.renderFps} render fps` }
+      : refReady
+        ? { label: 'Face transformation', state: 'idle', detail: 'reference ready' }
+        : { label: 'Face transformation', state: 'idle', detail: 'no reference' },
+    voice.active
+      ? { label: 'Voice conversion', state: 'active', detail: `${semis > 0 ? '+' : ''}${semis} semitones` }
+      : { label: 'Voice conversion', state: 'idle', detail: 'off' },
+    { label: 'Android link', state: 'idle', detail: 'postponed — needs hardware' },
   ];
 
   return (
-    <div className="mx-auto flex min-h-screen w-full max-w-md flex-col gap-5 px-4 pb-10 pt-6 safe-bottom sm:max-w-2xl">
-      <header className="flex items-center justify-between">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-teal-400/10 ring-1 ring-teal-400/30">
-            <Ghost size={18} className="text-teal-400" />
-          </div>
-          <div>
-            <h1 className="text-[17px] font-bold leading-tight tracking-tight">Phantom</h1>
-            <p className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">
-              Real-time face &amp; voice transformation
-            </p>
-          </div>
-        </div>
-        <span className="rounded-full border border-white/10 px-2.5 py-1 font-mono text-[10px] text-zinc-500">
-          MILESTONE 1
-        </span>
-      </header>
+    <div className="mx-auto flex min-h-screen w-full max-w-md flex-col gap-5 px-4 pb-10 pt-6 safe-bottom sm:max-w-3xl">
+      <Brand milestone="V2 · M4-6" />
 
-      <CameraView
-        videoRef={videoRef}
-        stream={camera.stream}
-        mirrored={mirror}
-        showOverlay={showLandmarks && camera.active}
-        tracker={tracker}
-        showLandmarks={showLandmarks}
-        placeholder={
-          <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
-            <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-white/[0.04] ring-1 ring-white/10">
-              <Video size={22} className="text-zinc-500" />
-            </div>
-            <p className="text-[14px] font-medium text-zinc-300">Camera is off</p>
-            <p className="max-w-[240px] text-[12px] leading-relaxed text-zinc-500">
-              Start the camera to see your live preview and face tracking. Everything is processed on this
-              device — nothing is streamed anywhere yet.
-            </p>
-          </div>
-        }
-      />
+      <div className="grid gap-4 sm:grid-cols-2">
+        <VideoPanel
+          title="1 · Original camera"
+          mode="video"
+          stream={camera.stream}
+          mirrored
+          active={camera.active}
+          videoRef={camVideoRef}
+          statusLabel={
+            camera.active
+              ? `${camera.resolution} · ${camera.fps} fps`
+              : camera.error
+                ? 'error'
+                : 'off'
+          }
+          statusTone={camera.active ? 'good' : camera.error ? 'warn' : 'neutral'}
+          emptyText={
+            camera.error ??
+            'Camera is off. Start it to feed the tracking and transformation engines. All processing stays on this device.'
+          }
+        />
+
+        <VideoPanel
+          title="2 · Phantom output"
+          mode="canvas"
+          canvasRef={outCanvasRef}
+          active={transformOn && refReady}
+          statusLabel={
+            transformOn && refReady
+              ? `${transformer.renderFps} fps`
+              : refReady
+                ? 'ready'
+                : 'no reference'
+          }
+          statusTone={transformOn && refReady ? 'good' : 'neutral'}
+          emptyIcon="wand"
+          emptyText={
+            refReady
+              ? 'Reference is ready. Start the Phantom output to see the warped face.'
+              : 'Upload a reference image, then start the Phantom output. This panel shows the transformed face, never the raw camera feed.'
+          }
+          badge={`PROTO · ${STATUS_TEXT.prototype}`}
+        />
+      </div>
 
       <div className="flex flex-wrap items-center gap-2.5">
         {camera.active ? (
           <button
             onClick={() => {
               log('info', 'camera', 'Stopping camera.');
-              tracker.dispose();
+              if (transformOn) stopTransform();
               camera.stop();
             }}
             className="flex items-center gap-2 rounded-xl bg-rose-500/15 px-4 py-2.5 text-[13px] font-semibold text-rose-400 ring-1 ring-rose-500/30 transition-colors hover:bg-rose-500/25"
@@ -180,43 +272,146 @@ export default function App() {
             <Video size={15} /> Start camera
           </button>
         )}
-        <button
-          onClick={() => setMirror(!mirror)}
-          className="rounded-xl border border-white/10 px-3.5 py-2.5 text-[13px] font-medium text-zinc-300 transition-colors hover:bg-white/5"
-        >
-          {mirror ? 'Mirrored' : 'Normal'}
-        </button>
-        <button
-          onClick={() => setShowLandmarks(!showLandmarks)}
-          disabled={!camera.active}
-          className="rounded-xl border border-white/10 px-3.5 py-2.5 text-[13px] font-medium text-zinc-300 transition-colors hover:bg-white/5 disabled:opacity-40"
-        >
-          {showLandmarks ? 'Overlay on' : 'Overlay off'}
-        </button>
+        {voice.active ? (
+          <button
+            onClick={toggleVoice}
+            className="flex items-center gap-2 rounded-xl bg-rose-500/15 px-4 py-2.5 text-[13px] font-semibold text-rose-400 ring-1 ring-rose-500/30 transition-colors hover:bg-rose-500/25"
+          >
+            <MicOff size={15} /> Stop voice
+          </button>
+        ) : (
+          <button
+            onClick={toggleVoice}
+            className="flex items-center gap-2 rounded-xl bg-teal-400/15 px-4 py-2.5 text-[13px] font-semibold text-teal-300 ring-1 ring-teal-400/30 transition-colors hover:bg-teal-400/25"
+          >
+            <Mic size={15} /> Start voice
+          </button>
+        )}
       </div>
 
-      {camera.active && tracker.faceDetected && (
-        <div className="flex flex-wrap gap-1.5">
-          {EXPRESSIONS.map((e) => (
-            <span
-              key={e.key}
-              className={`rounded-lg border px-2 py-1 font-mono text-[10px] ${
-                get(e.key) > 40
-                  ? 'border-teal-400/40 bg-teal-400/10 text-teal-300'
-                  : 'border-white/10 text-zinc-500'
-              }`}
-            >
-              {e.label} {get(e.key)}
-            </span>
-          ))}
+      <section className="rounded-2xl border border-white/10 bg-white/[0.03] p-4">
+        <h2 className="mb-3 text-[13px] font-semibold uppercase tracking-wider text-zinc-400">
+          Facial tracking (live)
+        </h2>
+        {camera.active && snapshot ? (
+          <>
+            <div className="flex flex-wrap gap-1.5">
+              {EXPRESSIONS.map((e) => (
+                <span
+                  key={e.key}
+                  className={`rounded-lg border px-2 py-1 font-mono text-[10px] ${
+                    get(e.key) > 40
+                      ? 'border-teal-400/40 bg-teal-400/10 text-teal-300'
+                      : 'border-white/10 text-zinc-500'
+                  }`}
+                >
+                  {e.label} {get(e.key)}
+                </span>
+              ))}
+            </div>
+            {pose && (
+              <p className="mt-2 font-mono text-[11px] text-zinc-500">
+                head pose — yaw {pose.yaw.toFixed(0)}° · pitch {pose.pitch.toFixed(0)}° · roll{' '}
+                {pose.roll.toFixed(0)}°
+              </p>
+            )}
+          </>
+        ) : (
+          <p className="text-[12px] text-zinc-500">
+            {camera.active ? 'Searching for a face…' : 'Start the camera to begin tracking.'}
+          </p>
+        )}
+      </section>
+
+      <section className="rounded-2xl border border-white/10 bg-white/[0.03] p-4">
+        <h2 className="mb-3 text-[13px] font-semibold uppercase tracking-wider text-zinc-400">
+          Reference image
+        </h2>
+        <ReferenceUploader referenceUrl={referenceUrl} onChange={handleReference} log={log} />
+      </section>
+
+      <section className="rounded-2xl border border-white/10 bg-white/[0.03] p-4">
+        <h2 className="mb-1 text-[13px] font-semibold uppercase tracking-wider text-zinc-400">
+          Voice processing
+        </h2>
+        <p className="mb-3 font-mono text-[10px] text-amber-300/80">
+          PROTOTYPE — real-time DSP pitch + formant engine. Not neural voice conversion. Not TTS.
+        </p>
+        <div className="mb-3 flex items-center gap-2">
+          <span className="w-10 font-mono text-[11px] text-zinc-500">in</span>
+          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-white/5">
+            <div className="h-full rounded-full bg-teal-400/70 transition-[width] duration-75" style={{ width: `${levels.in * 100}%` }} />
+          </div>
+          <span className="w-10 font-mono text-[11px] text-zinc-500">out</span>
+          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-white/5">
+            <div className="h-full rounded-full bg-teal-400/70 transition-[width] duration-75" style={{ width: `${levels.out * 100}%` }} />
+          </div>
         </div>
-      )}
+        <label className="mb-3 block">
+          <span className="font-mono text-[11px] text-zinc-500">
+            Pitch shift: {semis > 0 ? '+' : ''}{semis} semitones
+          </span>
+          <input
+            type="range"
+            min={-8}
+            max={8}
+            step={1}
+            value={semis}
+            disabled={!voice.active}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              setSemis(v);
+              voice.setParams({ semitones: v });
+            }}
+            className="mt-1 w-full accent-teal-400"
+          />
+        </label>
+        <label className="mb-3 block">
+          <span className="font-mono text-[11px] text-zinc-500">
+            Resonance (vocal tract character): {resonance > 0 ? '+' : ''}{resonance} dB
+          </span>
+          <input
+            type="range"
+            min={-6}
+            max={9}
+            step={0.5}
+            value={resonance}
+            disabled={!voice.active}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              setResonance(v);
+              voice.setParams({ resonanceDb: v });
+            }}
+            className="mt-1 w-full accent-teal-400"
+          />
+        </label>
+        <button
+          onClick={toggleMonitor}
+          disabled={!voice.active}
+          className={`rounded-xl border px-3.5 py-2 text-[12px] font-medium transition-colors disabled:opacity-40 ${
+            monitorOn
+              ? 'border-amber-400/40 bg-amber-400/10 text-amber-300'
+              : 'border-white/10 text-zinc-300 hover:bg-white/5'
+          }`}
+        >
+          {monitorOn ? 'Monitoring ON — headphones advised' : 'Live monitoring off'}
+        </button>
+      </section>
 
-      <StatusGrid items={statuses} />
-
-      <ReferenceUploader referenceUrl={referenceUrl} onChange={setReferenceUrl} log={log} />
-
-      <FeasibilityCard />
+      <section className="rounded-2xl border border-white/10 bg-white/[0.03] p-4">
+        <h2 className="mb-3 text-[13px] font-semibold uppercase tracking-wider text-zinc-400">
+          System status
+        </h2>
+        <StatusGrid items={statuses} />
+        <div className="mt-4 space-y-1.5">
+          <StatusBadge status="implemented" label="Camera preview, permissions, face tracking (478 landmarks, 52 expressions, head pose)" />
+          <StatusBadge status="prototype" label="Face transformation — mesh-warp of reference photo, driven by live landmarks" />
+          <StatusBadge status="prototype" label="Voice conversion — DSP pitch/formant shift of live speech" />
+          <StatusBadge status="not-implemented" label="Neural face reenactment (LivePortrait-class) — cannot run in-browser; needs Android/desktop" />
+          <StatusBadge status="not-implemented" label="Neural voice conversion (RVC-class) — cannot run in-browser; needs Android/desktop" />
+          <StatusBadge status="not-implemented" label="Android link, transmission, WhatsApp/Discord output (postponed)" />
+        </div>
+      </section>
 
       <LogConsole entries={entries} onClear={clear} />
 

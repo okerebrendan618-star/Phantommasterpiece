@@ -7,7 +7,7 @@ interface VideoPanelProps {
   mode: 'video' | 'canvas';
   stream?: MediaStream | null;
   mirrored?: boolean;
-  canvasRef?: React.RefObject<HTMLCanvasElement | null>;
+  canvasRef?: React.MutableRefObject<HTMLCanvasElement | null>;
   active: boolean;
   statusLabel: string;
   statusTone: 'neutral' | 'good' | 'warn';
@@ -74,7 +74,12 @@ export function VideoPanel({
             className={`h-full w-full object-cover ${mirrored ? 'scale-x-[-1]' : ''}`}
           />
         ) : (
-          <canvas ref={canvasRef} className="h-full w-full object-cover" />
+          <canvas
+            ref={(el) => {
+              if (canvasRef) canvasRef.current = el;
+            }}
+            className="h-full w-full object-cover"
+          />
         )}
         {!active && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-black/60 px-6 text-center">

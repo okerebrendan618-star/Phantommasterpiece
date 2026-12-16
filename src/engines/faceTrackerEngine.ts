@@ -3,7 +3,7 @@ import {
   FilesetResolver,
   type FaceLandmarkerResult,
 } from '@mediapipe/tasks-vision';
-import type { HeadPose, LogFn, Point3, TrackedFaceFrame } from './types';
+import type { HeadPose, Point3, TrackedFaceFrame } from './types';
 
 const WASM_CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.20/wasm';
 const MODEL_URL =
@@ -11,7 +11,6 @@ const MODEL_URL =
 
 const EMA_LANDMARK = 0.55;
 const EMA_BLEND = 0.5;
-const FPS_WINDOW = 1000;
 
 function smoothMap(target: Record<string, number>, next: Record<string, number>, a: number) {
   for (const k in next) target[k] = (target[k] ?? next[k]) * (1 - a) + next[k] * a;
@@ -43,6 +42,7 @@ export class FaceTrackerEngine {
   private smoothedBlend: Record<string, number> = {};
   private lastFrame: TrackedFaceFrame | null = null;
   private video: HTMLVideoElement | null = null;
+  private initPromise: Promise<void> | null = null;
 
   running = false;
   onWarning: ((message: string) => void) | null = null;
@@ -53,14 +53,22 @@ export class FaceTrackerEngine {
 
   async init(): Promise<void> {
     if (this.landmarker) return;
-    const fileset = await FilesetResolver.forVisionTasks(WASM_CDN);
-    this.landmarker = await FaceLandmarker.createFromOptions(fileset, {
-      baseOptions: { modelAssetPath: MODEL_URL, delegate: 'GPU' },
-      runningMode: 'VIDEO',
-      numFaces: 1,
-      outputFaceBlendshapes: true,
-      outputFacialTransformationMatrixes: true,
-    });
+    if (!this.initPromise) {
+      this.initPromise = (async () => {
+        const fileset = await FilesetResolver.forVisionTasks(WASM_CDN);
+        this.landmarker = await FaceLandmarker.createFromOptions(fileset, {
+          baseOptions: { modelAssetPath: MODEL_URL, delegate: 'GPU' },
+          runningMode: 'VIDEO',
+          numFaces: 1,
+          outputFaceBlendshapes: true,
+          outputFacialTransformationMatrixes: true,
+        });
+      })().catch((err) => {
+        this.initPromise = null;
+        throw err;
+      });
+    }
+    return this.initPromise;
   }
 
   attach(video: HTMLVideoElement) {
@@ -105,8 +113,7 @@ export class FaceTrackerEngine {
         const result = landmarker.detectForVideo(video, t0);
         const inferMs = performance.now() - t0;
         this.inferenceTimes.push(inferMs);
-        this.inferenceTimes = this.inferenceTimes.filter((_, i, arr) => i > arr.length - 60);
-        this.lastFrame = this.buildFrame(result, inferMs);
+        this.lastFrame = this.buildFrame(result);
         this.trackLoss(this.lastFrame !== null);
       } catch (err) {
         this.onWarning?.(err instanceof Error ? err.message : 'Inference error');
@@ -115,7 +122,7 @@ export class FaceTrackerEngine {
     this.raf = requestAnimationFrame(this.tick);
   };
 
-  private buildFrame(result: FaceLandmarkerResult, inferMs: number): TrackedFaceFrame | null {
+  private buildFrame(result: FaceLandmarkerResult): TrackedFaceFrame | null {
     const lm = result.faceLandmarks?.[0];
     if (!lm || lm.length === 0) return null;
 

@@ -1,5 +1,4 @@
 import { useCallback, useMemo, useRef, useState } from 'react';
-import { supabase } from '@/lib/supabase';
 
 export type LogLevel = 'info' | 'success' | 'warning' | 'error';
 
@@ -9,64 +8,77 @@ export interface LogEntry {
   source: string;
   message: string;
   time: Date;
-  synced: boolean;
 }
 
 const MAX_LOG = 200;
+const STORAGE_KEY = 'phantom_diagnostics_log';
 
-function sessionId(): string {
-  if (crypto.randomUUID) return crypto.randomUUID();
-  return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+interface StoredEntry {
+  id: string;
+  level: LogLevel;
+  source: string;
+  message: string;
+  time: string;
+}
+
+function loadStored(): LogEntry[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: StoredEntry[] = JSON.parse(raw);
+    return parsed.slice(-MAX_LOG).map((e) => ({ ...e, time: new Date(e.time) }));
+  } catch {
+    return [];
+  }
+}
+
+function persist(entries: LogEntry[]) {
+  try {
+    const stored: StoredEntry[] = entries.slice(-MAX_LOG).map((e) => ({
+      id: e.id,
+      level: e.level,
+      source: e.source,
+      message: e.message,
+      time: e.time.toISOString(),
+    }));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
+  } catch {
+    // Storage unavailable or full — the in-memory log keeps working.
+  }
 }
 
 export function useEventLog() {
-  const [entries, setEntries] = useState<LogEntry[]>([]);
+  const [entries, setEntries] = useState<LogEntry[]>(loadStored);
   const idRef = useRef(0);
-  const sessionRef = useRef(sessionId());
 
   const log = useCallback(
     (level: LogLevel, source: string, message: string) => {
       idRef.current += 1;
       const entry: LogEntry = {
-        id: `${idRef.current}`,
+        id: `${Date.now()}-${idRef.current}`,
         level,
         source,
         message,
         time: new Date(),
-        synced: false,
       };
       setEntries((prev) => {
         const next = [...prev, entry];
-        return next.length > MAX_LOG ? next.slice(next.length - MAX_LOG) : next;
+        const trimmed = next.length > MAX_LOG ? next.slice(next.length - MAX_LOG) : next;
+        persist(trimmed);
+        return trimmed;
       });
-
-      void (async () => {
-        const { error } = await supabase.from('diagnostics_events').insert({
-        session_id: sessionRef.current,
-        level,
-        source,
-        message,
-      });
-      if (error) {
-        // Local log stays fully functional even if persistence fails.
-        setEntries((prev) =>
-          prev.map((e) => (e.id === entry.id ? { ...e, synced: false } : e))
-        );
-      } else {
-        setEntries((prev) =>
-          prev.map((e) => (e.id === entry.id ? { ...e, synced: true } : e))
-        );
-      }
-      })();
     },
     []
   );
 
-  const clear = useCallback(() => setEntries([]), []);
+  const clear = useCallback(() => {
+    setEntries([]);
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }, []);
 
-  return useMemo(() => ({ entries, log, clear, sessionId: sessionRef.current }), [
-    entries,
-    log,
-    clear,
-  ]);
+  return useMemo(() => ({ entries, log, clear }), [entries, log, clear]);
 }
