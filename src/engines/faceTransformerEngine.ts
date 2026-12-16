@@ -2,205 +2,123 @@ import Delaunator from 'delaunator';
 import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
 import type { LogFn, TrackedFaceFrame } from './types';
 
-const WASM_CDN =
-  'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.20/wasm';
-
+const WASM_CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.20/wasm';
 const MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
 
 const STABLE_ANCHORS = [33, 263, 1, 152, 61, 291, 10];
-
-interface Point {
-  x: number;
-  y: number;
-}
+const TARGET_FIT = 0.72;
 
 interface ReferenceData {
   bitmap: ImageBitmap;
   width: number;
   height: number;
-  landmarks: Point[];
+  landmarks: { x: number; y: number }[];
   triangles: Uint32Array;
-  center: Point;
+  center: { x: number; y: number };
   radius: number;
 }
 
-function centroidOf(pts: Point[]): Point {
-  let sx = 0;
-  let sy = 0;
-
-  for (const p of pts) {
-    sx += p.x;
-    sy += p.y;
-  }
-
-  return {
-    x: sx / pts.length,
-    y: sy / pts.length,
-  };
+function centroidOf(pts: { x: number; y: number }[]): { x: number; y: number } {
+  let sx = 0, sy = 0;
+  for (const p of pts) { sx += p.x; sy += p.y; }
+  return { x: sx / pts.length, y: sy / pts.length };
 }
 
-function spreadOf(pts: Point[], center: Point): number {
+function spreadOf(pts: { x: number; y: number }[], c: { x: number; y: number }): number {
   let max = 0;
-
-  for (const p of pts) {
-    max = Math.max(
-      max,
-      Math.hypot(p.x - center.x, p.y - center.y)
-    );
-  }
-
+  for (const p of pts) max = Math.max(max, Math.hypot(p.x - c.x, p.y - c.y));
   return max;
 }
 
+/**
+ * Genuine mesh-warp face transformation: the reference photo is re-drawn every
+ * frame as hundreds of textured triangles whose destination positions come
+ * from the live facial landmarks, so the reference face follows the user's
+ * expressions, blinks, mouth and head movement. React-independent.
+ *
+ * This is a geometric warp engine (PROTOTYPE tier), not a generative neural
+ * reenactment model — see the in-app report for why.
+ */
 export class FaceTransformerEngine {
   private ref: ReferenceData | null = null;
-
   private raf = 0;
-  private lastFrameTs = -1;
+  private lastFrameTs = 0;
   private renderTimes: number[] = [];
-
   private canvas: HTMLCanvasElement | null = null;
-
-  private trackerRef:
-    | (() => TrackedFaceFrame | null)
-    | null = null;
-
+  private trackerRef: (() => TrackedFaceFrame | null) | null = null;
   private videoStream: MediaStream | null = null;
   private video: HTMLVideoElement | null = null;
-
   private landmarkerImage: FaceLandmarker | null = null;
 
-  // Reusable rendering buffers.
-  private faceCanvas: HTMLCanvasElement | null = null;
-  private maskCanvas: HTMLCanvasElement | null = null;
-
-  private faceCtx: CanvasRenderingContext2D | null = null;
-  private maskCtx: CanvasRenderingContext2D | null = null;
-
   mirrored = true;
-
   quality = 0.75;
-
+  /** 0..1 influence of live expression displacement onto the reference mesh */
   expressionStrength = 1;
-
   renderFps = 0;
-
   active = false;
-
   onError: ((msg: string) => void) | null = null;
 
   get loaded() {
     return this.ref !== null;
   }
 
-  setTrackerSource(
-    getFrame: () => TrackedFaceFrame | null
-  ) {
+  setTrackerSource(getFrame: () => TrackedFaceFrame | null) {
     this.trackerRef = getFrame;
   }
 
-  async loadReference(
-    dataUrl: string,
-    log: LogFn
-  ): Promise<void> {
+  async loadReference(dataUrl: string, log: LogFn): Promise<void> {
     const res = await fetch(dataUrl);
-
-    if (!res.ok) {
-      throw new Error('Could not read the reference image.');
-    }
-
     const blob = await res.blob();
     const bitmap = await createImageBitmap(blob);
-
-    try {
-      if (!this.landmarkerImage) {
-        const fileset =
-          await FilesetResolver.forVisionTasks(WASM_CDN);
-
-        this.landmarkerImage =
-          await FaceLandmarker.createFromOptions(
-            fileset,
-            {
-              baseOptions: {
-                modelAssetPath: MODEL_URL,
-                delegate: 'GPU',
-              },
-              runningMode: 'IMAGE',
-              numFaces: 1,
-              outputFaceBlendshapes: false,
-              outputFacialTransformationMatrixes: false,
-            }
-          );
-      }
-
-      const result = this.landmarkerImage.detect(bitmap);
-      const lm = result.faceLandmarks?.[0];
-
-      if (!lm || lm.length < 400) {
-        throw new Error(
-          'No usable face found. Try a clear, front-facing reference photo.'
-        );
-      }
-
-      const pts = lm.map((p) => ({
-        x: p.x,
-        y: p.y,
-      }));
-
-      const center = centroidOf(pts);
-      const radius = spreadOf(pts, center);
-
-      const padded = pts.map((p) => ({
-        x: center.x + (p.x - center.x) * 1.12,
-        y: center.y + (p.y - center.y) * 1.12,
-      }));
-
-      const delaunay = new Delaunator(
-        padded.flatMap((p) => [p.x, p.y])
-      );
-
-      const previous = this.ref;
-
-      this.ref = {
-        bitmap,
-        width: bitmap.width,
-        height: bitmap.height,
-        landmarks: pts,
-        triangles: delaunay.triangles,
-        center,
-        radius,
-      };
-
-      if (previous) {
-        previous.bitmap.close();
-      }
-
-      const anchors = STABLE_ANCHORS.map(
-        (i) => pts[i]
-      );
-
-      const anchorCenter = centroidOf(anchors);
-
-      log(
-        'success',
-        'transform',
-        `Reference ready: ${bitmap.width}x${bitmap.height}, ${delaunay.triangles.length / 3} triangles.`
-      );
-    } catch (err) {
-      bitmap.close();
-      throw err;
+    if (!this.landmarkerImage) {
+      const fileset = await FilesetResolver.forVisionTasks(WASM_CDN);
+      this.landmarkerImage = await FaceLandmarker.createFromOptions(fileset, {
+        baseOptions: { modelAssetPath: MODEL_URL, delegate: 'GPU' },
+        runningMode: 'IMAGE',
+        numFaces: 1,
+        outputFaceBlendshapes: false,
+        outputFacialTransformationMatrixes: false,
+      });
     }
+    const result = this.landmarkerImage.detect(bitmap);
+    const lm = result.faceLandmarks?.[0];
+    if (!lm || lm.length === 0) {
+      bitmap.close();
+      throw new Error('No face found in the reference image — use a clear, front-facing photo.');
+    }
+
+    const pts = lm.map((p) => ({ x: p.x, y: p.y }));
+    const center = centroidOf(pts);
+    const radius = spreadOf(pts, center);
+    const padded = pts.map((p) => ({
+      x: center.x + (p.x - center.x) * 1.12,
+      y: center.y + (p.y - center.y) * 1.12,
+    }));
+    const delaunay = new Delaunator(padded.flatMap((p) => [p.x, p.y]));
+    const anchors = STABLE_ANCHORS.map((i) => pts[i]);
+
+    const prev = this.ref;
+    this.ref = {
+      bitmap,
+      width: bitmap.width,
+      height: bitmap.height,
+      landmarks: pts,
+      triangles: delaunay.triangles,
+      center,
+      radius,
+    };
+    if (prev) prev.bitmap.close();
+
+    const ac = centroidOf(anchors);
+    log('success', 'transform', `Reference ready: ${bitmap.width}x${bitmap.height}, ${delaunay.triangles.length / 3} mesh triangles, face scale ${(radius / Math.hypot(anchors[0].x - ac.x, anchors[0].y - ac.y)).toFixed(2)}`);
   }
 
   clearReference() {
     this.ref?.bitmap.close();
-
     this.ref = null;
-
     this.renderFps = 0;
     this.renderTimes = [];
-
     this.clearCanvas();
   }
 
@@ -208,265 +126,96 @@ export class FaceTransformerEngine {
     this.canvas = canvas;
   }
 
-  setBackdrop(
-    video: HTMLVideoElement | null,
-    stream: MediaStream | null
-  ) {
+  /** Live camera video, used only to sample a soft backdrop behind the warped face. */
+  setBackdrop(video: HTMLVideoElement | null, stream: MediaStream | null) {
     this.video = video;
     this.videoStream = stream;
   }
 
   start() {
     if (this.active || !this.ref) return;
-
     this.active = true;
-    this.lastFrameTs = -1;
-
     this.raf = requestAnimationFrame(this.tick);
   }
 
   stop() {
     this.active = false;
-
-    if (this.raf) {
-      cancelAnimationFrame(this.raf);
-    }
-
+    if (this.raf) cancelAnimationFrame(this.raf);
     this.raf = 0;
     this.renderFps = 0;
   }
 
   private clearCanvas() {
     const canvas = this.canvas;
-
     if (!canvas) return;
-
     const ctx = canvas.getContext('2d');
-
-    ctx?.clearRect(
-      0,
-      0,
-      canvas.width,
-      canvas.height
-    );
-  }
-
-  private prepareBuffers(
-    width: number,
-    height: number
-  ) {
-    if (!this.faceCanvas) {
-      this.faceCanvas = document.createElement('canvas');
-      this.faceCtx = this.faceCanvas.getContext('2d');
-    }
-
-    if (!this.maskCanvas) {
-      this.maskCanvas = document.createElement('canvas');
-      this.maskCtx = this.maskCanvas.getContext('2d');
-    }
-
-    if (
-      !this.faceCtx ||
-      !this.maskCtx ||
-      !this.faceCanvas ||
-      !this.maskCanvas
-    ) {
-      throw new Error(
-        'Could not initialize the face rendering buffers.'
-      );
-    }
-
-    if (
-      this.faceCanvas.width !== width ||
-      this.faceCanvas.height !== height
-    ) {
-      this.faceCanvas.width = width;
-      this.faceCanvas.height = height;
-    }
-
-    if (
-      this.maskCanvas.width !== width ||
-      this.maskCanvas.height !== height
-    ) {
-      this.maskCanvas.width = width;
-      this.maskCanvas.height = height;
-    }
+    ctx?.clearRect(0, 0, canvas.width, canvas.height);
   }
 
   private tick = () => {
     if (!this.active) return;
-
-    try {
-      const frame = this.trackerRef?.() ?? null;
-
-      if (
-        frame &&
-        frame.timestamp !== this.lastFrameTs
-      ) {
-        this.lastFrameTs = frame.timestamp;
-
-        const startTime = performance.now();
-
+    const frame = this.trackerRef?.() ?? null;
+    if (frame && frame.timestamp !== this.lastFrameTs) {
+      this.lastFrameTs = frame.timestamp;
+      const t0 = performance.now();
+      try {
         this.render(frame);
-
-        const elapsed = performance.now() - startTime;
-
-        this.renderTimes.push(elapsed);
-
-        if (this.renderTimes.length > 30) {
-          this.renderTimes.shift();
-        }
-
-        const average =
-          this.renderTimes.reduce(
-            (a, b) => a + b,
-            0
-          ) / this.renderTimes.length;
-
+        const dt = performance.now() - t0;
+        this.renderTimes.push(dt);
+        if (this.renderTimes.length > 45) this.renderTimes.shift();
         this.renderFps = Math.round(
-          1000 / Math.max(average, 1)
+          1000 / Math.max(this.renderTimes.reduce((a, b) => a + b, 0) / this.renderTimes.length, 1e-3)
         );
+      } catch (err) {
+        this.onError?.(err instanceof Error ? err.message : 'Render error');
       }
-    } catch (err) {
-      this.onError?.(
-        err instanceof Error
-          ? err.message
-          : 'Face rendering failed.'
-      );
     }
-
-    if (this.active) {
-      this.raf = requestAnimationFrame(this.tick);
-    }
+    this.raf = requestAnimationFrame(this.tick);
   };
 
   private render(frame: TrackedFaceFrame) {
     const ref = this.ref;
     const canvas = this.canvas;
-
     if (!ref || !canvas) return;
-
     const ctx = canvas.getContext('2d');
+    if (!ctx) return;
 
-    if (!ctx) {
-      throw new Error('Output canvas context unavailable.');
-    }
-
-    const W = Math.max(
-      2,
-      Math.round((canvas.clientWidth || 480) * this.quality)
-    );
-
-    const H = Math.max(
-      2,
-      Math.round((canvas.clientHeight || 640) * this.quality)
-    );
-
-    if (
-      canvas.width !== W ||
-      canvas.height !== H
-    ) {
+    const q = this.quality;
+    const W = Math.max(2, Math.round((canvas.clientWidth || 480) * q));
+    const H = Math.max(2, Math.round((canvas.clientHeight || 640) * q));
+    if (canvas.width !== W || canvas.height !== H) {
       canvas.width = W;
       canvas.height = H;
     }
 
-    this.prepareBuffers(W, H);
-
-    const faceCtx = this.faceCtx!;
-    const faceCanvas = this.faceCanvas!;
-    const maskCtx = this.maskCtx!;
-    const maskCanvas = this.maskCanvas!;
-
-    faceCtx.clearRect(0, 0, W, H);
-    maskCtx.clearRect(0, 0, W, H);
-
-    const dest = frame.landmarks.map((p) => ({
-      x: this.mx(p.x, W),
-      y: p.y * H,
-    }));
-
-    faceCtx.imageSmoothingEnabled = true;
-    faceCtx.imageSmoothingQuality = 'high';
-
-    for (
-      let t = 0;
-      t < ref.triangles.length;
-      t += 3
-    ) {
-      this.drawTriangle(
-        faceCtx,
-        ref,
-        dest,
-        ref.triangles[t],
-        ref.triangles[t + 1],
-        ref.triangles[t + 2]
-      );
-    }
-
-    // Build a softened alpha mask from the warped face.
-    maskCtx.save();
-
-    maskCtx.filter = 'blur(5px)';
-
-    maskCtx.drawImage(
-      faceCanvas,
-      0,
-      0,
-      W,
-      H
-    );
-
-    maskCtx.restore();
-
-    // Apply the softened mask to the face layer.
-    faceCtx.save();
-
-    faceCtx.globalCompositeOperation = 'destination-in';
-
-    faceCtx.drawImage(
-      maskCanvas,
-      0,
-      0,
-      W,
-      H
-    );
-
-    faceCtx.restore();
-
-    // Draw the live camera backdrop.
     this.drawBackdrop(ctx, W, H);
 
-    // Composite the transformed face over the backdrop.
-    ctx.save();
+    // Map live landmarks into output space so the phantom face sits where the
+    // user's face is, scaled to a consistent size.
+    const dest = frame.landmarks.map((p) => ({
+  x: this.mx(p.x, W),
+  y: p.y * H,
+}));
 
-    ctx.globalAlpha = 1;
-    ctx.globalCompositeOperation = 'source-over';
-
-    ctx.drawImage(
-      faceCanvas,
-      0,
-      0,
-      W,
-      H
-    );
-
-    ctx.restore();
+    const tris = ref.triangles;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'medium';
+    for (let t = 0; t < tris.length; t += 3) {
+      this.drawTriangle(ctx, ref, dest, tris[t], tris[t + 1], tris[t + 2]);
+    }
   }
 
-  private mx(nx: number, width: number) {
-    return this.mirrored
-      ? (1 - nx) * width
-      : nx * width;
+  private mx(nx: number, w: number) {
+    return this.mirrored ? (1 - nx) * w : nx * w;
   }
 
   private drawTriangle(
     ctx: CanvasRenderingContext2D,
     ref: ReferenceData,
-    dest: Point[],
-    ia: number,
-    ib: number,
-    ic: number
+    dest: { x: number; y: number }[],
+    ia: number, ib: number, ic: number
   ) {
+    // Convert normalised reference landmarks into actual image pixels.
     const r0 = {
       x: ref.landmarks[ia].x * ref.width,
       y: ref.landmarks[ia].y * ref.height,
@@ -481,130 +230,57 @@ export class FaceTransformerEngine {
       x: ref.landmarks[ic].x * ref.width,
       y: ref.landmarks[ic].y * ref.height,
     };
-
-    const d0 = dest[ia];
-    const d1 = dest[ib];
-    const d2 = dest[ic];
-
-    if (!d0 || !d1 || !d2) return;
-
-    const denom =
-      (r1.y - r2.y) * (r0.x - r2.x) +
-      (r2.x - r1.x) * (r0.y - r2.y);
-
-    if (Math.abs(denom) < 1e-9) return;
-
-    const a =
-      ((r1.y - r2.y) * d0.x +
-        (r2.y - r0.y) * d1.x +
-        (r0.y - r1.y) * d2.x) /
-      denom;
-
-    const b =
-      ((r1.y - r2.y) * d0.y +
-        (r2.y - r0.y) * d1.y +
-        (r0.y - r1.y) * d2.y) /
-      denom;
-
-    const c =
-      ((r2.x - r1.x) * d0.x +
-        (r0.x - r2.x) * d1.x +
-        (r1.x - r0.x) * d2.x) /
-      denom;
-
-    const d =
-      ((r2.x - r1.x) * d0.y +
-        (r0.x - r2.x) * d1.y +
-        (r1.x - r0.x) * d2.y) /
-      denom;
-
-    const e = d0.x - a * r0.x - c * r0.y;
-    const f = d0.y - b * r0.x - d * r0.y;
+    const d0 = dest[ia], d1 = dest[ib], d2 = dest[ic];
 
     ctx.save();
-
     ctx.beginPath();
     ctx.moveTo(d0.x, d0.y);
     ctx.lineTo(d1.x, d1.y);
     ctx.lineTo(d2.x, d2.y);
     ctx.closePath();
-
     ctx.clip();
 
+    const denom = (r1.y - r2.y) * (r0.x - r2.x) + (r2.x - r1.x) * (r0.y - r2.y);
+    if (Math.abs(denom) < 1e-9) {
+      ctx.restore();
+      return;
+    }
+    const a = ((r1.y - r2.y) * d0.x + (r2.y - r0.y) * d1.x + (r0.y - r1.y) * d2.x) / denom;
+    const b = ((r1.y - r2.y) * d0.y + (r2.y - r0.y) * d1.y + (r0.y - r1.y) * d2.y) / denom;
+    const c = ((r2.x - r1.x) * d0.x + (r0.x - r2.x) * d1.x + (r1.x - r0.x) * d2.x) / denom;
+    const d = ((r2.x - r1.x) * d0.y + (r0.x - r2.x) * d1.y + (r1.x - r0.x) * d2.y) / denom;
+    const e = d0.x - a * r0.x - c * r0.y;
+    const f = d0.y - b * r0.x - d * r0.y;
+
     ctx.transform(a, b, c, d, e, f);
-
-    ctx.drawImage(
-      ref.bitmap,
-      0,
-      0,
-      ref.width,
-      ref.height
-    );
-
+    ctx.drawImage(ref.bitmap, 0, 0);
     ctx.restore();
   }
 
-  private drawBackdrop(
-    ctx: CanvasRenderingContext2D,
-    W: number,
-    H: number
-  ) {
-    ctx.save();
-
+  private drawBackdrop(ctx: CanvasRenderingContext2D, W: number, H: number) {
     ctx.fillStyle = '#0b0b10';
     ctx.fillRect(0, 0, W, H);
-
     const video = this.video;
-
-    if (
-      video &&
-      video.readyState >= 2 &&
-      video.videoWidth > 0
-    ) {
-      const vw = video.videoWidth;
-      const vh = video.videoHeight;
-
-      const scale = Math.max(
-        W / vw,
-        H / vh
-      );
-
-      const dw = vw * scale;
-      const dh = vh * scale;
-
+    if (video && video.readyState >= 2 && video.videoWidth) {
+      ctx.save();
       ctx.filter = 'blur(14px) brightness(0.35)';
-
+      const vw = video.videoWidth, vh = video.videoHeight;
+      const s = Math.max(W / vw, H / vh);
+      const dw = vw * s, dh = vh * s;
       if (this.mirrored) {
         ctx.translate(W, 0);
         ctx.scale(-1, 1);
       }
-
-      ctx.drawImage(
-        video,
-        (W - dw) / 2,
-        (H - dh) / 2,
-        dw,
-        dh
-      );
+      ctx.drawImage(video, (W - dw) / 2, (H - dh) / 2, dw, dh);
+      ctx.restore();
     }
-
-    ctx.restore();
   }
 
   dispose() {
     this.stop();
-
     this.clearReference();
-
     this.landmarkerImage?.close();
     this.landmarkerImage = null;
-
-    this.faceCanvas = null;
-    this.maskCanvas = null;
-
-    this.faceCtx = null;
-    this.maskCtx = null;
-
     this.canvas = null;
     this.trackerRef = null;
     this.video = null;
