@@ -192,23 +192,10 @@ export class FaceTransformerEngine {
 
     // Map live landmarks into output space so the phantom face sits where the
     // user's face is, scaled to a consistent size.
-    const anchorsLive = STABLE_ANCHORS.map((i) => ({
-      x: this.mx(frame.landmarks[i].x, W),
-      y: frame.landmarks[i].y * H,
-    }));
-    const liveCenter = centroidOf(anchorsLive);
-    const liveRadius = spreadOf(anchorsLive, liveCenter);
-    const refAnchors = STABLE_ANCHORS.map((i) => ref.landmarks[i]);
-    const refAnchorCenter = centroidOf(refAnchors);
-    const refAnchorRadius = spreadOf(refAnchors, refAnchorCenter);
-    const scale = ((liveRadius / Math.max(refAnchorRadius, 1e-6)) * 0.4 + 0.6) *
-      (Math.min(W, H) * TARGET_FIT) / (2 * ref.radius);
-    const outCenter = { x: W / 2, y: H / 2 };
-
     const dest = frame.landmarks.map((p) => ({
-      x: outCenter.x + (this.mx(p.x, W) - liveCenter.x) * scale * (0.55 + 0.45 * this.expressionStrength),
-      y: outCenter.y + (p.y * H - liveCenter.y) * scale * (0.55 + 0.45 * this.expressionStrength),
-    }));
+  x: this.mx(p.x, W),
+  y: p.y * H,
+}));
 
     const tris = ref.triangles;
     ctx.imageSmoothingEnabled = true;
