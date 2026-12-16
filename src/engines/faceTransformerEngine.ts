@@ -228,7 +228,21 @@ export class FaceTransformerEngine {
     dest: { x: number; y: number }[],
     ia: number, ib: number, ic: number
   ) {
-    const r0 = ref.landmarks[ia], r1 = ref.landmarks[ib], r2 = ref.landmarks[ic];
+    // Convert normalised reference landmarks into actual image pixels.
+    const r0 = {
+      x: ref.landmarks[ia].x * ref.width,
+      y: ref.landmarks[ia].y * ref.height,
+    };
+
+    const r1 = {
+      x: ref.landmarks[ib].x * ref.width,
+      y: ref.landmarks[ib].y * ref.height,
+    };
+
+    const r2 = {
+      x: ref.landmarks[ic].x * ref.width,
+      y: ref.landmarks[ic].y * ref.height,
+    };
     const d0 = dest[ia], d1 = dest[ib], d2 = dest[ic];
 
     ctx.save();
